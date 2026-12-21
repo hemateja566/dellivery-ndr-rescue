@@ -1,0 +1,45 @@
+"""Database connection and SQLAlchemy base.
+
+Why a separate module: the engine and sessionmaker are created once and shared
+across the application. Keeping them here avoids circular imports and makes it
+easy to swap in an async engine or a test database later.
+"""
+from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
+from app.config import settings
+
+
+class Base(DeclarativeBase):
+    """Base class for all ORM models.
+
+    Using DeclarativeBase (SQLAlchemy 2.0 style) gives us typed models and
+    consistent table metadata.
+    """
+    pass
+
+
+# Synchronous engine. For the pilot a single writer is fine; the rate limiter
+# and action ledger live in the database so coordination works across workers.
+engine = create_engine(
+    settings.database_url,
+    pool_pre_ping=True,          # recover from dropped DB connections
+    pool_recycle=1800,           # recycle connections after 30 min
+)
+
+# Session factory: not autocommitting, not autoflushing. Callers manage the
+# transaction explicitly (commit/rollback) so write-ahead ledger logic stays
+# deterministic.
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+def get_db() -> Session:
+    """FastAPI dependency that yields a DB session and closes it after the request.
+
+    Use this in route dependencies so every request gets its own session and
+    we never leak connections.
+    """
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

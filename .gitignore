@@ -1,0 +1,76 @@
+# Dellivery NDR Rescue — gitignore
+# Never commit secrets, datasets, PII, or local environment files.
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data (local only — never commit PII or customer datasets)
+data/
+*.csv
+*.json
+*.sql
+*.db
+*.sqlite
+
+# Logs
+*.log
+logs/
+
+# Alembic
+alembic/versions/   # generated migration files are reviewed individually
+
+# Frontend
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+.env.local
+.env.*.local
+
+# Test coverage
+htmlcov/
+.coverage
+.pytest_cache/
+
+# Evaluation reports (generated locally, never commit)
+reports/
+backend/reports/
