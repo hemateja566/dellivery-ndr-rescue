@@ -64,7 +64,7 @@ from sqlalchemy import select
 
 from app.db.session import Base, engine, SessionLocal
 from app.services.tms_actions import TmsActionService
-from app.services.tms_client import FakeTMSClient
+from app.services.tms_client import FakeTMSClient, build_tms_client
 from app.agents.extractor import Extractor
 from app.agents.orchestrator import Orchestrator
 from app.repositories import (
@@ -225,12 +225,13 @@ class ReplayResult:
 def replay_conversation(
     record: Dict[str, Any],
     db,
-    tms_client: FakeTMSClient,
+    tms_client,
     extractor: Extractor,
+    awb_override: Optional[str] = None,
 ) -> ReplayResult:
     """Replay one labelled conversation end-to-end and score it."""
     conv_id = record["conversation_id"]
-    awb = record.get("awb", f"AWB-{conv_id}")
+    awb = awb_override or record.get("awb", f"AWB-{conv_id}")
     gold_action = record.get("gold", {}).get("action", "other")
     messages_in = record.get("customer_turns", [])
 
@@ -247,9 +248,13 @@ def replay_conversation(
     if gold_pincode:
         shipment_state["address"] = shipment_state.get("address") or {}
         shipment_state["address"]["pincode"] = gold_pincode
-        tms_client.seed_pincode(gold_pincode, serviceable=True)
+        # Only seed the fake client; real TMS has its own pincode data.
+        if hasattr(tms_client, "seed_pincode"):
+            tms_client.seed_pincode(gold_pincode, serviceable=True)
 
-    tms_client.seed(awb, shipment_state)
+    # Only seed the fake client; real TMS already has the shipment data.
+    if hasattr(tms_client, "seed"):
+        tms_client.seed(awb, shipment_state)
 
     orchestrator = Orchestrator(
         db=db,
@@ -404,12 +409,41 @@ def evaluate(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     Base.metadata.create_all(bind=engine)
 
     db = SessionLocal()
-    tms_client = FakeTMSClient()
+    # Use build_tms_client() so TMS_MODE=real uses the live sandbox.
+    tms_client = build_tms_client()
     extractor = Extractor(gemini_api_key=None)
+
+    # When using real TMS, fetch NDR events from the sandbox and match
+    # conversations to real AWBs by reason_code.
+    real_ndr_by_reason: Dict[str, List[str]] = {}
+    is_real_tms = not isinstance(tms_client, FakeTMSClient)
+    if is_real_tms:
+        try:
+            page = 1
+            while True:
+                events, next_page = tms_client.fetch_ndr_events(page=page, per_page=100)
+                for ev in events:
+                    real_ndr_by_reason.setdefault(ev.reason, []).append(ev.awb)
+                if not next_page:
+                    break
+                page = next_page
+        except Exception as exc:
+            print(f"[warn] could not fetch NDR events from TMS: {exc}")
+            is_real_tms = False
 
     results: List[ReplayResult] = []
     for record in records:
-        res = replay_conversation(record, db, tms_client, extractor)
+        # Match to a real AWB when using real TMS.
+        awb_override = None
+        if is_real_tms:
+            reason = record.get("reason_code", "customer_unreachable")
+            awbs = real_ndr_by_reason.get(reason, [])
+            if awbs:
+                awb_override = awbs.pop(0)  # use each AWB once
+            else:
+                print(f"[warn] no real TMS AWB for reason {reason}, using synthetic AWB")
+
+        res = replay_conversation(record, db, tms_client, extractor, awb_override=awb_override)
         results.append(res)
 
     n = len(results)

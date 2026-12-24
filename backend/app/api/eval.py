@@ -84,7 +84,7 @@ def eval_start_conversation(
     if isinstance(shipment_data, dict):
         ndr_reason = shipment_data.get("ndr_reason") or shipment_data.get("reason") or ndr_reason
         customer_language = shipment_data.get("customer_language") or shipment_data.get("language")
-        tms_status = shipment_data.get("tms_status") or tms_status
+        tms_status = shipment_data.get("tms_status") or shipment_data.get("status") or tms_status
 
     # 2. Upsert the shipment locally (idempotent on awb).
     shipment = upsert_shipment(

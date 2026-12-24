@@ -1,14 +1,24 @@
 """TMS integration client (synchronous), aligned to the Dellivery pilot pack.
 
-Contract from the kickoff transcript + TMS sandbox docs:
-  * Rate limit: 30 requests/minute per key (we cap at 25 shared across the app).
-  * NDR feed: paginated, 50 per page, cursor-based. Webhook drops events — poll.
+Contract from the live sandbox docs at https://d2fx6o52qv8n2b.cloudfront.net/:
+
+  * Auth: Authorization: Bearer <key>. Get a key: POST /v1/sandbox/tenants {"name"}.
+  * Rate limit: 30 requests per minute per key (429 + Retry-After).
   * TMS returns 500s sometimes — retry safe reads, never blindly retry writes.
-  * Idempotency-Key header: if we send it, the TMS deduplicates on its side.
-  * Pincode endpoint: validate a pincode is serviceable before writing an
-    address correction ("There's a pincode endpoint. Use it before writing the
-    address." — Karan).
-  * Tenant creation: POST /v1/sandbox/tenants.
+  * Idempotency-Key header: Writes accept an Idempotency-Key header for dedup.
+  * Pagination: page-based (?page=&per_page=50), next_page null at the end.
+  * Re-attempt dates: today to 3 days ahead (IST), not Sunday.
+
+Endpoints:
+  GET  /v1/ndr?status=open|closed&page=1&per_page=50     NDR events, paginated
+  GET  /v1/shipments/{awb}                                shipment, status and timeline
+  POST /v1/shipments/{awb}/reattempt  {"date":"YYYY-MM-DD","slot":"morning|afternoon|evening","note"}
+  POST /v1/shipments/{awb}/address    {"line1","landmark","city","pincode"}
+  POST /v1/shipments/{awb}/payment-mode {"mode":"prepaid"}
+  POST /v1/shipments/{awb}/rto        {"reason"}
+  POST /v1/shipments/{awb}/opt-out    {}
+  GET  /v1/pincodes/{pincode}         serviceability {"pincode","valid","serviceable"}
+  POST /v1/sandbox/tenants {"name"}    create tenant key
 
 Two implementations ship together:
   * HttpxTMSClient — real HTTP client (TMS_MODE=real + key).
@@ -43,6 +53,10 @@ class TmsNotFoundError(TmsError):
 class TmsRateLimitedError(TmsError):
     """429 — too many requests."""
 
+    def __init__(self, retry_after: Optional[str] = None):
+        self.retry_after = retry_after
+        super().__init__(f"rate limited (retry after {retry_after}s)" if retry_after else "rate limited")
+
 
 class TmsServerError(TmsError):
     """5xx — transient server problem."""
@@ -64,7 +78,28 @@ class TmsNdrEvent:
     customer_phone: Optional[str] = None
     customer_language: Optional[str] = None
     created_at: Optional[str] = None
+    ndr_id: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_tms_response(cls, data: Dict[str, Any]) -> "TmsNdrEvent":
+        """Build from the raw TMS /v1/ndr response dict.
+
+        Maps TMS field names (reason_code, customer.preferred_language,
+        attempted_at) to our internal field names.
+        """
+        customer = data.get("customer", {}) or {}
+        address = data.get("address", {}) or {}
+        return cls(
+            awb=data.get("awb", ""),
+            reason=data.get("reason_code", "customer_unreachable"),
+            status=data.get("status", "NDR"),
+            customer_phone=customer.get("phone"),
+            customer_language=customer.get("preferred_language"),
+            created_at=data.get("attempted_at"),
+            ndr_id=data.get("ndr_id"),
+            raw=data,
+        )
 
 
 @dataclass
@@ -78,6 +113,7 @@ class TmsWriteResult:
 @dataclass
 class PincodeCheck:
     pincode: str
+    valid: bool
     serviceable: bool
     message: Optional[str] = None
 
@@ -112,11 +148,11 @@ class TokenBucket:
 class TMSClient(ABC):
     @abstractmethod
     def create_tenant(self) -> Dict[str, Any]:
-        """Create a sandbox tenant; returns {api_key, ...}."""
+        """Create a sandbox tenant; returns {api_key, tenant_id, ...}."""
 
     @abstractmethod
-    def fetch_ndr_events(self, cursor: Optional[str] = None, page_size: int = 50):
-        """Return (events, next_cursor). Page size default 50 per TMS docs."""
+    def fetch_ndr_events(self, page: int = 1, per_page: int = 50):
+        """Return (events, next_page). Page-based pagination per TMS docs."""
 
     @abstractmethod
     def get_shipment(self, awb: str) -> Optional[Dict[str, Any]]:
@@ -128,7 +164,9 @@ class TMSClient(ABC):
 
     @abstractmethod
     def write_action(self, awb: str, action_type: str, payload: Dict[str, Any]) -> TmsWriteResult:
-        """Execute a TMS mutation. Send Idempotency-Key header."""
+        """Execute a TMS mutation. Send Idempotency-Key header.
+        action_type: reattempt | address | payment_mode | rto | opt_out
+        """
 
 
 # ---------------------------------------------------------------------------
@@ -151,30 +189,43 @@ class HttpxTMSClient(TMSClient):
             )
         return self._client
 
-    def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        self.rate_limiter.acquire()
-        client = self._client_instance()
-        headers = kwargs.pop("headers", {})
-        headers["X-Request-Id"] = kwargs.pop("request_id", "") or self._new_request_id()
-        try:
-            resp = client.request(method, path, headers=headers, **kwargs)
-        except httpx.TimeoutException as exc:
-            raise TmsTimeoutError(str(exc)) from exc
-        except httpx.RequestError as exc:
-            raise TmsError(f"TMS request failed: {exc}") from exc
+    def _request(self, method: str, path: str, retry_reads: bool = True, **kwargs) -> httpx.Response:
+        max_read_retries = settings.tms_max_retries if retry_reads and method.upper() == "GET" else 0
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_read_retries + 1):
+            self.rate_limiter.acquire()
+            client = self._client_instance()
+            headers = kwargs.pop("headers", {})
+            headers["X-Request-Id"] = kwargs.pop("request_id", "") or self._new_request_id()
+            try:
+                resp = client.request(method, path, headers=headers, **kwargs)
+            except httpx.TimeoutException as exc:
+                last_exc = TmsTimeoutError(str(exc))
+                if attempt < max_read_retries:
+                    continue
+                raise last_exc
+            except httpx.RequestError as exc:
+                last_exc = TmsError(f"TMS request failed: {exc}")
+                if attempt < max_read_retries:
+                    continue
+                raise last_exc
 
-        status = resp.status_code
-        if status == 401 or status == 403:
-            raise TmsAuthError(f"TMS auth failed ({status})")
-        if status == 404:
-            raise TmsNotFoundError(f"TMS resource not found: {path}")
-        if status == 429:
-            raise TmsRateLimitedError(resp.headers.get("Retry-After"))
-        if 400 <= status < 500:
-            raise TmsClientError(f"TMS client error ({status}): {resp.text[:200]}")
-        if status >= 500:
-            raise TmsServerError(f"TMS server error ({status})")
-        return resp
+            status = resp.status_code
+            if status == 401 or status == 403:
+                raise TmsAuthError(f"TMS auth failed ({status})")
+            if status == 404:
+                raise TmsNotFoundError(f"TMS resource not found: {path}")
+            if status == 429:
+                raise TmsRateLimitedError(resp.headers.get("Retry-After"))
+            if 400 <= status < 500:
+                raise TmsClientError(f"TMS client error ({status}): {resp.text[:200]}")
+            if status >= 500:
+                last_exc = TmsServerError(f"TMS server error ({status})")
+                if attempt < max_read_retries:
+                    continue
+                raise last_exc
+            return resp
+        raise last_exc or TmsError("Request failed after retries")
 
     @staticmethod
     def _new_request_id() -> str:
@@ -182,17 +233,20 @@ class HttpxTMSClient(TMSClient):
         return str(uuid.uuid4())
 
     def create_tenant(self) -> Dict[str, Any]:
-        resp = self._request("POST", "/v1/sandbox/tenants")
+        resp = self._request("POST", "/v1/sandbox/tenants", json={"name": "dellivery-ndr-rescue"})
         return resp.json()
 
-    def fetch_ndr_events(self, cursor: Optional[str] = None, page_size: int = 50):
-        params: Dict[str, Any] = {"limit": page_size}
-        if cursor:
-            params["cursor"] = cursor
-        resp = self._request("GET", "/v1/ndr/events", params=params)
+    def fetch_ndr_events(self, page: int = 1, per_page: int = 50):
+        """Fetch NDR events with page-based pagination.
+
+        Returns (events, next_page) where next_page is None when there are no
+        more pages.
+        """
+        params: Dict[str, Any] = {"page": page, "per_page": per_page}
+        resp = self._request("GET", "/v1/ndr", params=params)
         data = resp.json()
-        events = [TmsNdrEvent(**e) for e in data.get("data", [])]
-        return events, data.get("next_cursor")
+        events = [TmsNdrEvent.from_tms_response(e) for e in data.get("data", [])]
+        return events, data.get("next_page")
 
     def get_shipment(self, awb: str) -> Optional[Dict[str, Any]]:
         try:
@@ -202,15 +256,35 @@ class HttpxTMSClient(TMSClient):
             return None
 
     def check_pincode(self, pincode: str) -> PincodeCheck:
-        resp = self._request("GET", f"/v1/pincode/serviceable/{pincode}")
+        resp = self._request("GET", f"/v1/pincodes/{pincode}")
         data = resp.json()
         return PincodeCheck(
             pincode=pincode,
+            valid=bool(data.get("valid", False)),
             serviceable=bool(data.get("serviceable", False)),
             message=data.get("message"),
         )
 
     def write_action(self, awb: str, action_type: str, payload: Dict[str, Any]) -> TmsWriteResult:
+        """Execute a TMS mutation against the specific action endpoint.
+
+        Maps internal action types to the correct TMS endpoint path:
+          reschedule -> /reattempt
+          address_update -> /address
+          prepaid -> /payment-mode
+          refusal/rto -> /rto
+          opt_out -> /opt-out
+        """
+        endpoint_map = {
+            "reschedule": "reattempt",
+            "address_update": "address",
+            "prepaid": "payment-mode",
+            "refusal": "rto",
+            "rto_confirmed": "rto",
+            "opt_out": "opt-out",
+        }
+        path_action = endpoint_map.get(action_type, action_type)
+
         # Idempotency-Key header: TMS deduplicates on its side when we send it.
         idempotency_key = hashlib.sha256(
             f"{awb}|{action_type}|{json.dumps(payload, sort_keys=True)}".encode()
@@ -218,20 +292,29 @@ class HttpxTMSClient(TMSClient):
         headers = {"Idempotency-Key": idempotency_key}
         try:
             resp = self._request(
-                "POST", f"/v1/shipments/{awb}/actions",
-                json={"action_type": action_type, "payload": payload},
+                "POST",
+                f"/v1/shipments/{awb}/{path_action}",
+                json=payload,
                 headers=headers,
             )
             data = resp.json()
             return TmsWriteResult(
                 success=True,
-                reference=data.get("reference") or data.get("id"),
+                reference=data.get("reference") or data.get("id") or data.get("awb"),
                 summary=data.get("summary") or resp.text[:200],
             )
         except TmsTimeoutError:
             return TmsWriteResult(success=False, uncertain=True)
         except TmsServerError as exc:
             return TmsWriteResult(success=False, uncertain=True, summary=str(exc))
+        except TmsRateLimitedError as exc:
+            # Rate-limited by TMS — treat as uncertain, let the ledger reconcile.
+            retry_after = exc.retry_after
+            return TmsWriteResult(
+                success=False,
+                uncertain=True,
+                summary=f"rate limited (retry after {retry_after}s)",
+            )
 
     def close(self):
         if self._client:
@@ -260,7 +343,8 @@ class FakeTMSClient(TMSClient):
 
     def seed(self, awb: str, state: Dict[str, Any]):
         self._shipments[awb] = dict(state)
-        pincode = state.get("address", {}).get("pincode") if isinstance(state.get("address"), dict) else None
+        address = state.get("address", {})
+        pincode = address.get("pincode") if isinstance(address, dict) else None
         if pincode:
             self._serviceable_pincodes[str(pincode)] = True
 
@@ -274,27 +358,27 @@ class FakeTMSClient(TMSClient):
         self._tenant_key = key
         return {"api_key": key, "tenant_id": f"fake-tenant-{uuid.uuid4().hex[:8]}"}
 
-    def fetch_ndr_events(self, cursor=None, page_size=50):
+    def fetch_ndr_events(self, page: int = 1, per_page: int = 50):
         self.rate_limiter.acquire()
         events = []
         items = list(self._shipments.items())
-        # Simple cursor pagination: cursor = starting index.
-        start = int(cursor) if cursor and cursor.isdigit() else 0
-        page = items[start:start + page_size]
-        next_cursor = str(start + page_size) if start + page_size < len(items) else None
-        for awb, state in page:
+        # Page-based pagination: page = 1-based index.
+        start = (page - 1) * per_page
+        page_items = items[start:start + per_page]
+        next_page = page + 1 if start + per_page < len(items) else None
+        for awb, state in page_items:
             address = state.get("address", {})
             events.append(
                 TmsNdrEvent(
                     awb=awb,
                     reason=state.get("ndr_reason", "customer_unreachable"),
-                    status=state.get("tms_status", "NDR_CREATED"),
+                    status=state.get("tms_status", "NDR"),
                     customer_phone=state.get("customer_phone"),
                     customer_language=state.get("customer_language"),
                     raw=state,
                 )
             )
-        return events, next_cursor
+        return events, next_page
 
     def get_shipment(self, awb: str) -> Optional[Dict[str, Any]]:
         self.rate_limiter.acquire()
@@ -306,6 +390,7 @@ class FakeTMSClient(TMSClient):
         serviceable = self._serviceable_pincodes.get(str(pincode), True)
         return PincodeCheck(
             pincode=pincode,
+            valid=len(str(pincode)) == 6 and str(pincode).isdigit(),
             serviceable=serviceable,
             message="serviceable" if serviceable else "not serviceable",
         )

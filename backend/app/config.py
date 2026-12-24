@@ -38,7 +38,8 @@ class Settings(BaseSettings):
 
     # ---- Transport Management System (TMS) sandbox ----
     # Use the EXACT base URL, header names and routes from the live sandbox docs.
-    tms_base_url: str = "https://d1koyi9gmfyw6w.cloudfront.net"
+    # Current sandbox: https://d2fx6o52qv8n2b.cloudfront.net
+    tms_base_url: str = "https://d2fx6o52qv8n2b.cloudfront.net"
     tms_api_key: Optional[str] = None        # local/dev only; eval key takes precedence per request
     tms_mode: str = "mock"                   # mock | real  (mock = run without a live sandbox)
     tms_timeout_seconds: float = 10.0
