@@ -214,6 +214,36 @@ class Orchestrator:
             self.db.commit()
             return replies
 
+        # ── Handle pending customer confirmation before calling the LLM ──
+        if sm.current_state == AWAITING_CONFIRMATION:
+            normalized = text.strip().lower().strip(" \t\r\n.!?,;:'\"")
+
+            yes_replies = {
+                "yes", "y", "yeah", "yes please",
+                "confirm", "confirmed", "okay", "ok"
+            }
+
+            no_replies = {
+                "no", "n", "no thanks", "no please",
+                "cancel", "don't"
+            }
+
+            if normalized in yes_replies:
+                return self.handle_confirmation(conversation_id, confirmed=True)
+
+            if normalized in no_replies:
+                return self.handle_confirmation(conversation_id, confirmed=False)
+
+            reply = (
+                "Please reply 'yes' to confirm the pending action, "
+                "or 'no' to cancel it."
+            )
+            replies.append(AgentReply(text=reply, state=conversation.state))
+            self._persist_outbound(conversation.id, reply)
+            self.db.commit()
+            return replies
+
+       
         # ── Extract intent & fields (LLM proposes) ────────────────────────
         history = self._build_history(conversation.id)
         extraction = self.extractor.extract(
