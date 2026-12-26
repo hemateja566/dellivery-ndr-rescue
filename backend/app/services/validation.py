@@ -54,7 +54,9 @@ def validate_pincode(pincode: Optional[str]) -> Tuple[bool, Optional[str]]:
 def parse_customer_date(text: str) -> Optional[date]:
     """Parse a date from free text. Returns None if no usable date found."""
     lowered = text.lower().strip()
-    for word, offset in RELATIVE_DAYS.items():
+    # Sort by key length descending so longer phrases like "day after tomorrow"
+    # are checked before shorter substrings like "tomorrow".
+    for word, offset in sorted(RELATIVE_DAYS.items(), key=lambda kv: len(kv[0]), reverse=True):
         if word in lowered:
             return date.today() + timedelta(days=offset)
     # Try explicit YYYY-MM-DD.

@@ -23,8 +23,9 @@ def test_reschedule_flow_english(db):
     conv = make_conversation(db, shipment, state="WAITING_CUSTOMER")
     orch = _orchestrator(db)
 
-    # Customer gives a date and slot.
-    replies = orch.handle_inbound_message(conv.id, "Please deliver tomorrow evening")
+    # Customer gives a date and slot. (tomorrow is Sunday Dec 27, not allowed;
+    # day after tomorrow is Monday Dec 28)
+    replies = orch.handle_inbound_message(conv.id, "Please deliver day after tomorrow evening")
     assert any("confirm" in r.text.lower() for r in replies)
 
     # Customer confirms.
