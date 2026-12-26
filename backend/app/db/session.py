@@ -20,8 +20,30 @@ class Base(DeclarativeBase):
 
 # Synchronous engine. For the pilot a single writer is fine; the rate limiter
 # and action ledger live in the database so coordination works across workers.
+# Use Psycopg 3 explicitly instead of SQLAlchemy's default psycopg2 driver.
+database_url = settings.database_url
+
+if database_url.startswith("postgresql://"):
+    database_url = database_url.replace(
+        "postgresql://",
+        "postgresql+psycopg://",
+        1,
+    )
+elif database_url.startswith("postgres://"):
+    database_url = database_url.replace(
+        "postgres://",
+        "postgresql+psycopg://",
+        1,
+    )
+elif database_url.startswith("postgresql+psycopg2://"):
+    database_url = database_url.replace(
+        "postgresql+psycopg2://",
+        "postgresql+psycopg://",
+        1,
+    )
+
 engine = create_engine(
-    settings.database_url,
+    database_url,
     pool_pre_ping=True,          # recover from dropped DB connections
     pool_recycle=1800,           # recycle connections after 30 min
 )
