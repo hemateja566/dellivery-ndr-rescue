@@ -28,10 +28,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
+import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -68,6 +72,23 @@ class TmsTimeoutError(TmsError):
 
 class TmsClientError(TmsError):
     """4xx other than auth/not-found."""
+
+
+_LIMITERS: Dict[str, TokenBucket] = {}
+_LIMITERS_LOCK = threading.Lock()
+
+
+def key_fingerprint(api_key: Optional[str]) -> str:
+    """Non-reversible tenant id derived from a key. Safe to store and log."""
+    return hashlib.sha256((api_key or "").encode()).hexdigest()[:16]
+
+
+def limiter_for(api_key: str) -> TokenBucket:
+    with _LIMITERS_LOCK:
+        fp = key_fingerprint(api_key)
+        if fp not in _LIMITERS:
+            _LIMITERS[fp] = TokenBucket(settings.tms_rate_limit_per_minute)
+        return _LIMITERS[fp]
 
 
 @dataclass
@@ -119,30 +140,28 @@ class PincodeCheck:
 
 
 class TokenBucket:
-    """Token-bucket rate limiter shared across the application.
+    """Sliding-window limiter: at most `rate` calls in any 60 seconds.
 
-    One bucket for the whole process so the aggregate request rate stays below
-    the TMS 30 req/min limit regardless of workers or route handlers.
-    Synchronous (time.sleep) to match the sync service layer.
+    Instances are shared per API key (see `limiter_for`), so the limit holds
+    across requests, not just within one client object.
     """
 
-    def __init__(self, rate_per_minute: int, capacity: Optional[int] = None):
-        self.rate = rate_per_minute / 60.0  # tokens per second
-        self.capacity = float(capacity or rate_per_minute)
-        self.tokens = self.capacity
-        self.last_refill = time.monotonic()
+    def __init__(self, rate_per_minute: int):
+        self.limit = max(1, rate_per_minute)
+        self.calls: deque = deque()
+        self.lock = threading.Lock()
 
     def acquire(self) -> None:
         while True:
-            now = time.monotonic()
-            elapsed = now - self.last_refill
-            self.last_refill = now
-            self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
-            if self.tokens >= 1.0:
-                self.tokens -= 1.0
-                return
-            wait = (1.0 - self.tokens) / self.rate
-            time.sleep(min(wait, 1.0))
+            with self.lock:
+                now = time.monotonic()
+                while self.calls and now - self.calls[0] >= 60:
+                    self.calls.popleft()
+                if len(self.calls) < self.limit:
+                    self.calls.append(now)
+                    return
+                wait = 60 - (now - self.calls[0])
+            time.sleep(max(wait, 0.05))
 
 
 class TMSClient(ABC):
@@ -182,9 +201,9 @@ class HttpxTMSClient(TMSClient):
     def __init__(self, base_url: str, api_key: str):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
+        self.tenant = key_fingerprint(api_key)
+        self.rate_limiter = limiter_for(api_key)
         self._client: Optional[httpx.Client] = None
-        # Cap below the documented 30 req/min limit, shared across the app.
-        self.rate_limiter = TokenBucket(settings.tms_rate_limit_per_minute)
 
     def _client_instance(self) -> httpx.Client:
         if self._client is None:
@@ -195,48 +214,63 @@ class HttpxTMSClient(TMSClient):
             )
         return self._client
 
-    def _request(self, method: str, path: str, retry_reads: bool = True, **kwargs) -> httpx.Response:
-        max_read_retries = settings.tms_max_retries if retry_reads and method.upper() == "GET" else 0
-        last_exc: Optional[Exception] = None
-        for attempt in range(max_read_retries + 1):
-            self.rate_limiter.acquire()
-            client = self._client_instance()
-            headers = kwargs.pop("headers", {})
-            headers["X-Request-Id"] = kwargs.pop("request_id", "") or self._new_request_id()
-            try:
-                resp = client.request(method, path, headers=headers, **kwargs)
-            except httpx.TimeoutException as exc:
-                last_exc = TmsTimeoutError(str(exc))
-                if attempt < max_read_retries:
-                    continue
-                raise last_exc
-            except httpx.RequestError as exc:
-                last_exc = TmsError(f"TMS request failed: {exc}")
-                if attempt < max_read_retries:
-                    continue
-                raise last_exc
+    def _request(self, method: str, path: str, *, headers: Optional[dict] = None, **kwargs) -> httpx.Response:
+        """One logical call with retries.
 
-            status = resp.status_code
-            if status == 401 or status == 403:
-                raise TmsAuthError(f"TMS auth failed ({status})")
-            if status == 404:
-                raise TmsNotFoundError(f"TMS resource not found: {path}")
-            if status == 429:
-                raise TmsRateLimitedError(resp.headers.get("Retry-After"))
-            if 400 <= status < 500:
-                raise TmsClientError(f"TMS client error ({status}): {resp.text[:200]}")
-            if status >= 500:
-                last_exc = TmsServerError(f"TMS server error ({status})")
-                if attempt < max_read_retries:
-                    continue
-                raise last_exc
-            return resp
-        raise last_exc or TmsError("Request failed after retries")
+        Writes are retried too: each carries an Idempotency-Key, which the TMS
+        deduplicates, so a lost response cannot become a second re-attempt.
+        """
+        headers = dict(headers or {})
+        if method != "GET" and not headers.get("Idempotency-Key"):
+            retries = 0
+        else:
+            retries = settings.tms_max_retries
+        for attempt in range(retries + 1):
+            self.rate_limiter.acquire()
+            try:
+                resp = self._client.request(method, path, headers=headers, **kwargs)
+            except httpx.TimeoutException as exc:
+                error: TmsError = TmsTimeoutError(str(exc))
+                retry_after = None
+            except httpx.RequestError as exc:
+                error = TmsError(f"TMS request failed: {type(exc).__name__}")
+                retry_after = None
+            else:
+                status = resp.status_code
+                if status < 400:
+                    return resp
+                if status in (401, 403):
+                    raise TmsAuthError(f"TMS auth failed ({status})")
+                if status == 404:
+                    raise TmsNotFoundError(f"TMS resource not found: {path}")
+                if status == 429:
+                    retry_after = resp.headers.get("Retry-After")
+                    error = TmsRateLimitedError(retry_after)
+                elif status >= 500:
+                    retry_after = None
+                    error = TmsServerError(f"TMS server error ({status})")
+                else:
+                    raise TmsClientError(f"TMS client error ({status})")
+            if attempt >= retries:
+                raise error
+            self._backoff(attempt, retry_after)
+        raise TmsError("unreachable")
 
     @staticmethod
     def _new_request_id() -> str:
         import uuid
         return str(uuid.uuid4())
+
+    @staticmethod
+    def _backoff(attempt: int, retry_after: Optional[str] = None) -> None:
+        try:
+            delay = float(retry_after) if retry_after else 0.0
+        except ValueError:
+            delay = 0.0
+        if not delay:
+            delay = settings.tms_backoff_seconds * (2 ** attempt)
+            delay *= 1 + random.random() / 4
+        time.sleep(min(delay, 30.0))
 
     def create_tenant(self) -> Dict[str, Any]:
         resp = self._request("POST", "/v1/sandbox/tenants", json={"name": "dellivery-ndr-rescue"})

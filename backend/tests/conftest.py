@@ -3,6 +3,8 @@
 Tests use an in-memory SQLite database so they run without PostgreSQL, and the
 FakeTMSClient so they run without a live TMS sandbox or API keys.
 """
+from __future__ import annotations
+
 import asyncio
 import os
 import uuid
@@ -22,7 +24,6 @@ from app.config import settings
 from app.main import create_app
 from app.services.tms_actions import TmsActionService
 from app.services.tms_client import FakeTMSClient
-from app.agents.extractor import Extractor
 
 
 @pytest.fixture(scope="session")
@@ -70,12 +71,8 @@ def tms_service(db):
     return TmsActionService(db=db, tms_client=FakeTMSClient())
 
 
-@pytest.fixture
-def extractor():
-    return Extractor(gemini_api_key=None)
-
-
 # --- Helpers to build a shipment + conversation in tests ---
+
 
 def make_shipment(db, awb="AWB1001", ndr_reason="customer_unreachable"):
     from app.repositories import upsert_shipment

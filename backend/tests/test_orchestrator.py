@@ -5,7 +5,6 @@ confirmation gate — all without a live TMS or LLM key.
 """
 from app.services.tms_actions import TmsActionService
 from app.services.tms_client import FakeTMSClient
-from app.agents.extractor import Extractor
 from app.agents.orchestrator import Orchestrator
 from tests.conftest import make_shipment, make_conversation
 
@@ -13,7 +12,6 @@ from tests.conftest import make_shipment, make_conversation
 def _orchestrator(db):
     return Orchestrator(
         db=db,
-        extractor=Extractor(gemini_api_key=None),
         tms_service=TmsActionService(db=db, tms_client=FakeTMSClient()),
     )
 
@@ -54,7 +52,7 @@ def test_stop_opt_out(db):
 
     replies = orch.handle_inbound_message(conv.id, "STOP")
     assert conv.state == "OPTED_OUT"
-    assert any("stop sending" in r.text.lower() for r in replies)
+    assert any("opted out" in r.text.lower() for r in replies)
 
     # After STOP, further messages are not processed by AI.
     replies = orch.handle_inbound_message(conv.id, "hello")

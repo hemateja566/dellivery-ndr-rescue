@@ -22,6 +22,9 @@ PROHIBITED_PROMISE_PATTERNS = [
     r"\bmoney back\b",
     r"\breturn the money\b",
     r"\bwe will pay\b",
+    r"रिफंड",
+    r"छूट",
+    r"தள்ளுபடி",
 ]
 
 # Abusive / off-topic signal words (lightweight; combined with LLM intent).
@@ -32,6 +35,9 @@ ABUSIVE_PATTERNS = [
     r"\b(stupid|idiot|moron|damn|scam|fraud|cheat)\w*\b",
     r"\bhell\b",  # standalone "hell" only — not "hello"
     r"\b(pagal|bekar|bakra|bakwaas|nonsense)\w*\b",
+    r"\bबेकार\b",
+    r"\bपागल\b",
+    r"\bबकवास\b",
 ]
 
 STOP_VARIANTS = {"stop", "stop ", " stop", "stop.", "stop!", "stop?", "stopp", "STOP", "Stop"}

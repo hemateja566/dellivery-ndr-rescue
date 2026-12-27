@@ -63,5 +63,6 @@ def get_db() -> Session:
     db = SessionLocal()
     try:
         yield db
+        db.commit()
     finally:
         db.close()

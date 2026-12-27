@@ -4,12 +4,42 @@ Wires together routers, middleware, startup/shutdown lifespan events and the
 shared rate-limiter / action-ledger coordination. Kept small so each concern
 lives in its route module under app/api/.
 """
+import asyncio
+import logging
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.db.session import engine, Base
+from app.db.session import engine, Base, SessionLocal
+
+logger = logging.getLogger("dellivery")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def _tick(poll: bool):
+    from app.services.intake import sync_ndr
+    from app.services.reminders import run_due_reminders
+    with SessionLocal() as db:
+        run_due_reminders(db)
+        if poll:
+            sync_ndr(db)
+
+
+async def _worker():
+    """Reminders every minute; NDR polling when NDR_POLL_SECONDS > 0."""
+    next_poll = 0.0
+    while True:
+        poll = settings.ndr_poll_seconds > 0 and time.monotonic() >= next_poll
+        if poll:
+            next_poll = time.monotonic() + settings.ndr_poll_seconds
+        try:
+            await asyncio.to_thread(_tick, poll)
+        except Exception as exc:
+            logger.warning("background job failed: %s", type(exc).__name__)
+        await asyncio.sleep(60)
 
 
 @asynccontextmanager
@@ -22,8 +52,9 @@ async def lifespan(app: FastAPI):
     # Create tables (dev convenience). Alembic migrations are the source of
     # truth for production schema changes.
     Base.metadata.create_all(bind=engine)
+    task = asyncio.create_task(_worker())
     yield
-    # Shutdown: nothing to close for now (TMS client closed per-request).
+    task.cancel()
 
 
 def create_app() -> FastAPI:
@@ -42,14 +73,20 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    from app.api import health, eval as eval_api, shipments, conversations, operators, metrics
+    from app.api import health, eval as eval_api, shipments, conversations, operators, metrics, brands
+    from app.api.deps import require_ops
 
     app.include_router(health.router)
     app.include_router(eval_api.router, prefix="/api/eval")
-    app.include_router(shipments.router, prefix="/api")
-    app.include_router(conversations.router, prefix="/api")
-    app.include_router(operators.router, prefix="/api")
-    app.include_router(metrics.router, prefix="/api")
+    ops = [Depends(require_ops)]
+    for module in (shipments, conversations, operators, metrics, brands):
+        app.include_router(module.router, prefix="/api", dependencies=ops)
+
+    @app.post("/api/ndr/sync", dependencies=ops)
+    def sync():
+        from app.services.intake import sync_ndr
+        with SessionLocal() as db:
+            return sync_ndr(db)
 
     return app
 

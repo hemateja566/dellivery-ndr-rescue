@@ -58,6 +58,8 @@ class ShipmentUpdate(BaseModel):
 
 
 class ShipmentOut(ShipmentBase):
+    conversation_id: Optional[str] = None
+    state: Optional[str] = None
     id: str
     version: int
     created_at: datetime

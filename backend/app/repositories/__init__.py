@@ -89,6 +89,7 @@ def get_conversation(db: Session, conversation_id: uuid.UUID) -> Optional[Conver
 def get_conversation_by_shipment(db: Session, shipment_id: uuid.UUID) -> Optional[Conversation]:
     return db.execute(
         select(Conversation).where(Conversation.shipment_id == shipment_id)
+        .order_by(Conversation.started_at.desc()).limit(1)
     ).scalar_one_or_none()
 
 

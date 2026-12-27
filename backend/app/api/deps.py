@@ -1,18 +1,18 @@
 """Route dependencies.
 
-Provides the DB session, extractor and TMS action service shared across route
+Provides the DB session and TMS action service shared across route
 handlers. Creating them here keeps routes thin and testable.
 """
-from typing import Generator
+from typing import Generator, Optional
 
-from fastapi import Depends
+import secrets
+from fastapi import Depends, HTTPException, Header
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
-from app.agents.extractor import Extractor
 from app.agents.orchestrator import Orchestrator
-from app.services.tms_actions import TmsActionService
 from app.config import settings
+from app.services.tms_actions import TmsActionService
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -23,11 +23,9 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def get_extractor() -> Extractor:
-    return Extractor(
-        gemini_api_key=settings.gemini_api_key,
-        model=settings.gemini_model,
-    )
+def require_ops(x_ops_token: Optional[str] = Header(None)):
+    if settings.ops_token and not secrets.compare_digest(x_ops_token or "", settings.ops_token):
+        raise HTTPException(status_code=401, detail="ops token required")
 
 
 def get_tms_service(db: Session = Depends(get_db)) -> TmsActionService:

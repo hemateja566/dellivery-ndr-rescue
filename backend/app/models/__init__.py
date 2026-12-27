@@ -199,3 +199,14 @@ class BrandConfig(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+
+
+class ConversationSecret(Base):
+    """Which TMS tenant a conversation belongs to. The key is held encrypted."""
+    __tablename__ = "conversation_secrets"
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    key_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
