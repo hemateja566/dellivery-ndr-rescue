@@ -181,8 +181,52 @@ class Orchestrator:
         if intent == "refusal":
             return self._ask_confirm(conversation, "refusal", data_for_nlu(text), "confirm_rto")
 
-        # Off-topic / unrelated → redirect
-        replies = [self._reply(conversation, "redirect")]
+        # Abuse → escalate politely, no TMS write.
+        if intent == "abuse":
+            conversation.outcome_action = "close_politely"
+            conversation.state = ESCALATED
+            reply = self._reply(conversation, "abuse", terminal=True)
+            reply.escalated = True
+            record(
+                self.db,
+                shipment_id=shipment.id,
+                conversation_id=conversation.id,
+                event_type="escalated_abuse",
+                actor="system",
+            )
+            self.db.commit()
+            return [reply]
+
+        # Prohibited promise (refund/discount/etc.) → refuse, no TMS write.
+        if intent == "no_promise":
+            conversation.outcome_action = "no_promise"
+            reply = self._reply(conversation, "no_promise", terminal=True)
+            record(
+                self.db,
+                shipment_id=shipment.id,
+                conversation_id=conversation.id,
+                event_type="no_promise",
+                actor="system",
+            )
+            self.db.commit()
+            return [reply]
+
+        # Off-topic / unrelated → redirect, no TMS write.
+        if intent == "redirect":
+            conversation.outcome_action = "redirect"
+            reply = self._reply(conversation, "redirect", terminal=True)
+            record(
+                self.db,
+                shipment_id=shipment.id,
+                conversation_id=conversation.id,
+                event_type="redirected",
+                actor="system",
+            )
+            self.db.commit()
+            return [reply]
+
+        # Truly unclear → clarify.
+        replies = [self._reply(conversation, "clarify")]
         self.db.commit()
         return replies
 
@@ -272,6 +316,9 @@ class Orchestrator:
         action = conversation.pending_action
         data = conversation.pending_payload or {}
         if action == "reschedule":
+            if not data.get("date"):
+                conversation.state = COLLECTING_DETAILS
+                return [self._reply(conversation, "ask_date")]
             if data["date"] < str(nlu.today_ist()):
                 conversation.state = COLLECTING_DETAILS
                 return [self._reply(conversation, "bad_date")]

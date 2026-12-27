@@ -299,9 +299,13 @@ def nlu_classify(text: str) -> Optional[str]:
     """Deterministic intent classification."""
     t = text.lower()
 
-    # STOP detection
+    # STOP detection (highest priority — safety)
     if STOP_WORDS.search(t):
         return "stop"
+
+    # Abuse → escalate politely (safety)
+    if ABUSE.search(t):
+        return "abuse"
 
     # Prepaid / COD not ready
     if PREPAID.search(t):
@@ -311,11 +315,15 @@ def nlu_classify(text: str) -> Optional[str]:
     if RTO.search(t) and not NOT_RTO.search(t):
         return "refusal"
 
+    # Prohibited promise (refund/discount/etc.) → refuse, no TMS write.
+    if PROMISE.search(t):
+        return "no_promise"
+
     # Address correction
     if looks_like_address(text):
         return "address_update"
 
-    # Date/slot cues - only count as reschedule if there's delivery context
+    # Date/slot cues — reschedule intent
     if _word_list("tomorrow", "kal", "परसों", "parson", "parso", "evening", "morning", "afternoon",
                   "subah", "shaam", "dopahar").search(t):
         return "reschedule"

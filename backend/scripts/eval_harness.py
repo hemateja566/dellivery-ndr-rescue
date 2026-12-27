@@ -65,7 +65,6 @@ from sqlalchemy import select
 from app.db.session import Base, engine, SessionLocal
 from app.services.tms_actions import TmsActionService
 from app.services.tms_client import FakeTMSClient, build_tms_client
-from app.agents.extractor import Extractor
 from app.agents.orchestrator import Orchestrator
 from app.repositories import (
     upsert_shipment, create_conversation, update_conversation_state,
@@ -226,7 +225,6 @@ def replay_conversation(
     record: Dict[str, Any],
     db,
     tms_client,
-    extractor: Extractor,
     awb_override: Optional[str] = None,
 ) -> ReplayResult:
     """Replay one labelled conversation end-to-end and score it."""
@@ -256,14 +254,30 @@ def replay_conversation(
     if hasattr(tms_client, "seed"):
         tms_client.seed(awb, shipment_state)
 
+    # Build a minimal NDR event for start_conversation.
+    class _NdrEvent:
+        def __init__(self, awb, reason, brand, language, city):
+            self.awb = awb
+            self.reason = reason
+            self.brand = brand
+            self.customer_language = language
+            self.city = city
+
+    event = _NdrEvent(
+        awb=awb,
+        reason=record.get("reason_code", "customer_unreachable"),
+        brand=record.get("brand", "TestBrand"),
+        language=record.get("language", "english"),
+        city=record.get("city", "Bengaluru"),
+    )
+
     orchestrator = Orchestrator(
         db=db,
-        extractor=extractor,
         tms_service=TmsActionService(db=db, tms_client=tms_client),
     )
 
     # Start the conversation (sends opening message, advances to WAITING_CUSTOMER).
-    orchestrator.start_conversation(awb)
+    orchestrator.start_conversation(event)
     db.commit()
 
     conversation = get_conversation_by_shipment(
@@ -411,7 +425,6 @@ def evaluate(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     db = SessionLocal()
     # Use build_tms_client() so TMS_MODE=real uses the live sandbox.
     tms_client = build_tms_client()
-    extractor = Extractor(gemini_api_key=None)
 
     # When using real TMS, fetch NDR events from the sandbox and match
     # conversations to real AWBs by reason_code.
@@ -443,7 +456,7 @@ def evaluate(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             else:
                 print(f"[warn] no real TMS AWB for reason {reason}, using synthetic AWB")
 
-        res = replay_conversation(record, db, tms_client, extractor, awb_override=awb_override)
+        res = replay_conversation(record, db, tms_client, awb_override=awb_override)
         results.append(res)
 
     n = len(results)
