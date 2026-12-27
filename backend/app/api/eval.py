@@ -11,7 +11,7 @@ from app.api.deps import get_db
 from app.agents.orchestrator import Orchestrator
 from app.config import settings
 from app.models import Conversation
-from app.schemas import EvalMessageResponse, EvalStartRequest, EvalStartResponse, MessageItem
+from app.schemas import EvalMessageRequest, EvalMessageResponse, EvalStartRequest, EvalStartResponse, MessageItem
 from app.services.intake import start_for_event
 from app.services.tenancy import key_for
 from app.services.tms_actions import TmsActionService
