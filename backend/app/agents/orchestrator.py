@@ -330,6 +330,15 @@ class Orchestrator:
 
         # Build the minimal payload and ask for confirmation.
         payload = self._default_payload(action, proposal)
+        if action == "reattempt" and not payload.get("date"):
+            reply = (
+                "Please provide a valid delivery date within the next 3 days. "
+                "Sunday is not available for rescheduling."
+            )
+            replies.append(AgentReply(text=reply, state=conversation.state))
+            self._persist_outbound(conversation.id, reply)
+            self.db.commit()
+            return replies
         sm.transition(AWAITING_CONFIRMATION, f"{action}_awaiting_confirmation")
         update_conversation_state(
             self.db, conversation.id, sm.current_state,
@@ -347,11 +356,28 @@ class Orchestrator:
     @staticmethod
     def _default_payload(action: str, proposal) -> dict:
         if action == "reattempt":
-            # Default to tomorrow evening if no date/slot extracted.
-            from app.services.validation import parse_customer_date, validate_slot
+            from app.services.validation import (
+                parse_customer_date,
+                validate_slot,
+                delivery_date_from_offset,
+            )
+
             d = parse_customer_date(proposal.new_date or "") if proposal.new_date else None
-            slot = proposal.time_slot or "evening"
-            return {"day_offset": (d - date.today()).days if d else 1, "slot": slot}
+            day_offset = (d - date.today()).days if d else 1
+
+            date_ok, norm_date, date_err = delivery_date_from_offset(day_offset)
+            if not date_ok or norm_date is None:
+                return {}
+
+            slot_ok, slot = validate_slot(proposal.time_slot or "evening")
+            if not slot_ok:
+                slot = "evening"
+
+            return {
+                "date": str(norm_date),
+                "slot": slot,
+                "note": "Customer-confirmed delivery reschedule",
+            }
         if action == "address_update":
             return {"address": proposal.address, "pincode": proposal.pincode, "landmark": proposal.landmark}
         if action == "prepaid":
@@ -363,8 +389,10 @@ class Orchestrator:
     @staticmethod
     def _confirm_text(action: str, payload: dict) -> str:
         if action == "reattempt":
-            return (f"Please confirm: reschedule your delivery in {payload.get('day_offset', 1)} day(s), "
-                    f"{payload.get('slot', 'evening')} slot. Reply 'yes' to confirm.")
+            return (
+                f"Please confirm: reschedule your delivery to {payload.get('date')}, "
+                f"{payload.get('slot', 'evening')} slot. Reply 'yes' to confirm."
+            )
         if action == "address_update":
             return (f"Please confirm the corrected address: {payload.get('address')}, "
                     f"pincode {payload.get('pincode')}, landmark {payload.get('landmark')}. "
@@ -429,7 +457,7 @@ class Orchestrator:
         update_conversation_state(
             self.db, conversation.id, sm.current_state,
             pending_action="reschedule",
-            pending_payload={"day_offset": day_offset, "slot": slot},
+            pending_payload={ "date": str(norm_date), "slot": slot,"note": "Customer-confirmed delivery reschedule",},
         )
         self.db.commit()
 

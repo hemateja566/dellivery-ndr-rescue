@@ -163,7 +163,13 @@ class TMSClient(ABC):
         """Validate a pincode is serviceable before an address write."""
 
     @abstractmethod
-    def write_action(self, awb: str, action_type: str, payload: Dict[str, Any]) -> TmsWriteResult:
+    def write_action(
+        self,
+        awb: str,
+        action_type: str,
+        payload: Dict[str, Any],
+        idempotency_key: str,
+    ) -> TmsWriteResult:
         """Execute a TMS mutation. Send Idempotency-Key header.
         action_type: reattempt | address | payment_mode | rto | opt_out
         """
@@ -265,7 +271,13 @@ class HttpxTMSClient(TMSClient):
             message=data.get("message"),
         )
 
-    def write_action(self, awb: str, action_type: str, payload: Dict[str, Any]) -> TmsWriteResult:
+    def write_action(
+        self,
+        awb: str,
+        action_type: str,
+        payload: Dict[str, Any],
+        idempotency_key: str,
+    ) -> TmsWriteResult:
         """Execute a TMS mutation against the specific action endpoint.
 
         Maps internal action types to the correct TMS endpoint path:
@@ -286,9 +298,9 @@ class HttpxTMSClient(TMSClient):
         path_action = endpoint_map.get(action_type, action_type)
 
         # Idempotency-Key header: TMS deduplicates on its side when we send it.
-        idempotency_key = hashlib.sha256(
-            f"{awb}|{action_type}|{json.dumps(payload, sort_keys=True)}".encode()
-        ).hexdigest()
+        if not idempotency_key:
+            raise ValueError("idempotency_key_required_for_tms_write")
+
         headers = {"Idempotency-Key": idempotency_key}
         try:
             resp = self._request(
@@ -395,22 +407,49 @@ class FakeTMSClient(TMSClient):
             message="serviceable" if serviceable else "not serviceable",
         )
 
-    def write_action(self, awb: str, action_type: str, payload: Dict[str, Any]) -> TmsWriteResult:
+    def write_action(
+        self,
+        awb: str,
+        action_type: str,
+        payload: Dict[str, Any],
+        idempotency_key: str,
+    ) -> TmsWriteResult:
         self.rate_limiter.acquire()
-        key = hashlib.sha256(
-            f"{awb}|{action_type}|{json.dumps(payload, sort_keys=True)}".encode()
-        ).hexdigest()
+
+        if not idempotency_key:
+            raise ValueError("idempotency_key_required_for_tms_write")
+
+        key = idempotency_key
+
         if key in self._writes:
             stored = self._writes[key]
             return TmsWriteResult(
-                success=True, reference=stored.get("reference"), summary=stored.get("summary")
+                success=True,
+                reference=stored.get("reference"),
+                summary=stored.get("summary"),
             )
+
         reference = f"tms-{awb[-6:]}-{action_type}-{abs(hash(key)) % 100000}"
-        self._writes[key] = {"reference": reference, "summary": "applied"}
+        self._writes[key] = {
+            "reference": reference,
+            "summary": "applied",
+        }
+
         ship = self._shipments.setdefault(awb, {})
         ship["tms_status"] = f"action_{action_type}_applied"
         ship["last_action"] = action_type
-        return TmsWriteResult(success=True, reference=reference, summary="applied")
+
+        if action_type in ("reschedule", "reattempt"):
+            ship["next_attempt"] = {
+                "date": payload.get("date"),
+                "slot": payload.get("slot"),
+            }
+
+        return TmsWriteResult(
+            success=True,
+            reference=reference,
+            summary="applied",
+        )
 
     def close(self):
         pass

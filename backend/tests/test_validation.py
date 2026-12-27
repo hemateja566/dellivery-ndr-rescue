@@ -27,17 +27,35 @@ def test_relative_date_parsing():
 
 def test_date_window():
     today = date.today()
-    # Today is allowed per client brief ("today to 3 days ahead").
+
+    # Today is allowed unless it falls on Sunday.
     ok, d, err = validate_delivery_date(today)
-    assert ok is True
-    ok, d, err = validate_delivery_date(today + timedelta(days=2))
-    assert ok is True
-    # 4 days ahead is too far.
+
+    if today.weekday() == 6:
+        assert ok is False
+        assert err == "date_is_sunday"
+    else:
+        assert ok is True
+
+    # Two days ahead is valid unless it falls on Sunday.
+    future_date = today + timedelta(days=2)
+    ok, d, err = validate_delivery_date(future_date)
+
+    if future_date.weekday() == 6:
+        assert ok is False
+        assert err == "date_is_sunday"
+    else:
+        assert ok is True
+
+    # Four days ahead is too far.
     ok, d, err = validate_delivery_date(today + timedelta(days=4))
     assert ok is False
+    assert err == "date_too_far"
+
     # Past date is invalid.
     ok, d, err = validate_delivery_date(today - timedelta(days=1))
     assert ok is False
+
     # None is invalid.
     ok, d, err = validate_delivery_date(None)
     assert ok is False

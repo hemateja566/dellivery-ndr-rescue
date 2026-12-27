@@ -160,7 +160,12 @@ class TmsActionService:
         self.db.commit()
 
         try:
-            result = self.tms_client.write_action(awb, action_type, payload)
+            result = self.tms_client.write_action(
+                awb,
+                action_type,
+                payload,
+                idempotency_key=action.idempotency_key,
+            )
         except Exception as exc:  # network down etc.
             logger.exception("TMS write raised for action %s", action.id)
             result = TmsWriteResult(success=False, uncertain=True, summary=str(exc))
@@ -191,79 +196,108 @@ class TmsActionService:
 
     def _reconcile(self, action: TmsAction, awb: str, action_type: str,
                    payload: Dict[str, Any]) -> ActionOutcome:
-        """Read TMS state and decide whether the desired action already landed.
-
-        A read-after-write check compares the INTENDED action, not merely whether
-        the shipment record changed (a status change could be unrelated).
-        """
+        """Reconcile uncertain TMS writes without blindly retrying them."""
         try:
             remote = self.tms_client.get_shipment(awb)
-        except Exception as exc:  # cannot reach TMS
-            logger.warning("cannot reconcile action %s: %s", action.id, exc)
+        except Exception as exc:
+            logger.warning(
+                "Cannot reconcile action %s: %s",
+                action.id,
+                exc,
+            )
             append_event(
-                self.db, shipment_id=action.shipment_id, event_type="tms_reconcile_failed",
-                actor="system", payload_redacted={"action_type": action_type, "error": str(exc)[:200]},
+                self.db,
+                shipment_id=action.shipment_id,
+                event_type="tms_reconcile_failed",
+                actor="system",
+                payload_redacted={
+                    "action_type": action_type,
+                    "error": str(exc)[:200],
+                },
             )
             self.db.commit()
             return ActionOutcome(
-                succeeded=False, action_id=str(action.id), idempotency_key=action.idempotency_key,
-                status="unknown", reference=None,
-                summary="reconciliation failed — operator review",
+                succeeded=False,
+                action_id=str(action.id),
+                idempotency_key=action.idempotency_key,
+                status="unknown",
+                reference=None,
+                summary="Reconciliation failed; operator review required",
                 needs_operator_review=True,
             )
-
-        desired_present = self._desired_state_present(remote, action_type, payload)
-        if desired_present:
+        if self._desired_state_present(remote, action_type, payload):
+            reference = remote.get("reference") or remote.get("id")
             mark_action_succeeded(
-                self.db, action.id,
-                tms_reference=remote.get("reference") or remote.get("id"),
-                response_summary="reconciled — desired state present in TMS",
+                self.db,
+                action.id,
+                tms_reference=reference,
+                response_summary="Reconciled: exact desired state found in TMS",
             )
             self.db.commit()
             append_event(
-                self.db, shipment_id=action.shipment_id, event_type="tms_action_reconciled_succeeded",
-                actor="system", payload_redacted={"action_type": action_type},
+                self.db,
+                shipment_id=action.shipment_id,
+                event_type="tms_action_reconciled_succeeded",
+                actor="system",
+                payload_redacted={
+                    "action_type": action_type,
+                    "reference": reference,
+                },
             )
             self.db.commit()
             return ActionOutcome(
-                succeeded=True, action_id=str(action.id), idempotency_key=action.idempotency_key,
-                status="succeeded", reference=remote.get("reference"), summary="reconciled",
+                succeeded=True,
+                action_id=str(action.id),
+                idempotency_key=action.idempotency_key,
+                status="succeeded",
+                reference=reference,
+                summary="Reconciled successfully",
             )
-
-        # Desired state absent. Retry once with the same idempotency key if safe.
-        if action.attempts < 3:
-            return self.execute(action.id, awb, action_type, payload)
-
-        # Still uncertain after bounded attempts → stop, escalate, never duplicate.
+        # No authoritative confirmation. Never retry an uncertain write.
         append_event(
-            self.db, shipment_id=action.shipment_id, event_type="tms_action_escalated",
-            actor="system", payload_redacted={"action_type": action_type, "attempts": action.attempts},
+            self.db,
+            shipment_id=action.shipment_id,
+            event_type="tms_action_escalated",
+            actor="system",
+            payload_redacted={
+                "action_type": action_type,
+                "reason": "desired_state_not_confirmed",
+            },
         )
         self.db.commit()
         return ActionOutcome(
-            succeeded=False, action_id=str(action.id), idempotency_key=action.idempotency_key,
-            status="unknown", reference=None,
-            summary="uncertain after bounded retries — escalated to operator",
+            succeeded=False,
+            action_id=str(action.id),
+            idempotency_key=action.idempotency_key,
+            status="unknown",
+            reference=None,
+            summary="TMS outcome uncertain; operator review required",
             needs_operator_review=True,
         )
 
     @staticmethod
-    def _desired_state_present(remote: Optional[Dict[str, Any]], action_type: str,
-                               payload: Dict[str, Any]) -> bool:
-        """Heuristic: does the TMS already reflect our intended action?"""
-        if not remote:
+    def _desired_state_present(
+        remote: Optional[Dict[str, Any]],
+        action_type: str,
+        payload: Dict[str, Any],
+    ) -> bool:
+        """Confirm only an exact reschedule match in the TMS response."""
+        if not isinstance(remote, dict):
             return False
-        status = (remote.get("tms_status") or "").lower()
-        last_action = (remote.get("last_action") or "").lower()
-        if action_type == "reschedule":
-            return "reschedule" in status or last_action == "reschedule"
-        if action_type == "address_update":
-            return "address" in status or last_action == "address_update"
-        if action_type == "refusal":
-            return "refusal" in status or "rto" in status or last_action in ("refusal", "rto")
-        if action_type == "prepaid":
-            return "prepaid" in status or last_action == "prepaid"
-        return last_action == action_type
+        if action_type in ("reschedule", "reattempt"):
+            next_attempt = remote.get("next_attempt")
+            if not isinstance(next_attempt, dict):
+                return False
+            remote_date = next_attempt.get("date")
+            remote_slot = next_attempt.get("slot")
+            return (
+                str(remote_date) == str(payload.get("date"))
+                and str(remote_slot).lower()
+                == str(payload.get("slot")).lower()
+            )
+        # Other action types need documented response schemas
+        # before automatic reconciliation can confirm them.
+        return False
 
     @staticmethod
     def _redact(action_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
